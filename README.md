@@ -7,7 +7,6 @@
 Set up as many Claude accounts on one machine as you like, give each a name, talk to any of them by name,
 and hand them long jobs that keep running even when you close the app.
 
-[![tests](https://github.com/bazl-E/claude-crew/actions/workflows/test.yml/badge.svg)](https://github.com/bazl-E/claude-crew/actions/workflows/test.yml)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
 ![Claude Code skill](https://img.shields.io/badge/Claude%20Code-skill-d97757)
@@ -247,7 +246,7 @@ bash tests/run.sh
 The tests use a fake `claude` command, so nothing signs in and no tokens are spent. They cover adding, signing in,
 renaming and removing accounts, usage readings and probes, chats that remember, picking the account with the most
 room, detached jobs, the mailbox, resume, stop, waiters, moving a job between accounts, rule syncing, and macOS's
-older bash 3.2. CI runs them on macOS and Ubuntu.
+older bash 3.2. A GitHub Actions workflow (`.github/workflows/test.yml`) runs them on macOS and Ubuntu.
 
 ## Uninstall
 
