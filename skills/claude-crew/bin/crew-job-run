@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# crew-job-run start <job> | resume <job> <message-file>
+# The foreground runner behind `crew job`, which starts it detached (its own session, nohup), so closing or restarting
+# the Claude app does not stop the job. Runs Claude Code in print mode on the job's account, appends the stream-json
+# transcript to <job>.jsonl, saves the session id, and writes <job>.status (exit, error, usage limit, reset time).
+set -u
+BIN_DIR="$(cd "$(dirname "$0")" && pwd)"; SKILL_DIR="$(dirname "$BIN_DIR")"
+CREW_HOME="${CREW_HOME:-$HOME/.claude-crew}"; J="$CREW_HOME/jobs"
+mode="${1:?start or resume}"; job="${2:?job}"
+echo $$ > "$J/$job.pid"
+# Print mode stops a job's background shells 10 minutes after its last turn; allow 4 hours, so a job that ends its
+# turn while its own test run is queued is still woken with the result.
+export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-14400000}"
+acct=$(cat "$J/$job.account"); model=$(cat "$J/$job.model"); perm=$(cat "$J/$job.perm"); cwd=$(cat "$J/$job.cwd")
+args=(-p --permission-mode "$perm" --model "$model" --output-format stream-json --verbose --add-dir "$J" --add-dir "$SKILL_DIR")
+while IFS= read -r d; do [ -n "$d" ] && args+=(--add-dir "$d"); done < "$J/$job.dirs"
+log="$J/$job.jsonl"; started=$(date '+%Y-%m-%d %H:%M:%S')
+cd "$cwd" || { echo "crew-job-run: cannot cd to $cwd" >&2; exit 2; }
+if [ "$mode" = start ]; then
+  "$BIN_DIR/crew" run "$acct" "${args[@]}" < "$J/$job.prompt.md" >> "$log" 2>> "$J/$job.err"; rc=$?
+elif [ "$mode" = resume ]; then
+  "$BIN_DIR/crew" run "$acct" "${args[@]}" --resume "$(cat "$J/$job.session")" < "${3:?message file}" >> "$log" 2>> "$J/$job.err"; rc=$?
+else
+  echo "usage: crew-job-run start|resume ..." >&2; exit 2
+fi
+python3 - "$log" "$J/$job" "$rc" "$started" <<'PY'
+import json, sys, datetime, os, re
+log, base, rc, started = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+sid = result = err = turns = None
+for line in open(log, encoding='utf-8', errors='replace'):
+    try: e = json.loads(line)
+    except Exception: continue
+    if e.get('session_id'): sid = e['session_id']
+    if e.get('type') == 'result': result, err, turns = e.get('result'), e.get('is_error'), e.get('num_turns')
+if sid: open(base + '.session', 'w').write(sid)
+tail = open(base + '.err', encoding='utf-8', errors='replace').read()[-800:] if os.path.exists(base + '.err') else ''
+text = ((result or '') + ' ' + tail).lower()
+limited = any(k in text for k in ('usage limit', 'rate limit', 'session limit', 'hit your limit', 'hour limit', 'weekly limit', ' 429'))
+auth = any(k in text for k in ('failed to authenticate', 'oauth token has expired', 'invalid api key', 'please run /login', 'not logged in', ' 401'))
+resets_at = None
+m = re.search(r'resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)', text)
+if limited and m:
+    h = int(m.group(1)) % 12 + (12 if m.group(3) == 'pm' else 0); mi = int(m.group(2) or 0)
+    now = datetime.datetime.now(); t = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+    if t <= now: t += datetime.timedelta(days=1)
+    resets_at = t.strftime('%Y-%m-%d %H:%M:%S')
+st = {'job': os.path.basename(base), 'session': sid, 'exit': rc, 'is_error': err, 'turns': turns, 'limited': limited,
+      'auth_failed': auth, 'resets_at': resets_at, 'started': started, 'ended': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+open(base + '.status', 'w').write(json.dumps(st, indent=1))
+flag = (' LIMITED until ' + str(resets_at)) if limited else (' LOGIN LAPSED' if auth else '')
+print('JOB', st['job'], 'exit', rc, 'error' if err else 'ok', flag)
+print((result or '(no final message)')[-4000:])
+PY

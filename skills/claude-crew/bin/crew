@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+# crew: run a crew of Claude Code accounts from one machine and one Claude session.
+#
+# Each account is a named Claude Code sign-in with its own settings folder (CLAUDE_CONFIG_DIR), so its login, usage
+# limits and sessions stay separate. "main" always means your normal account (~/.claude).
+#
+#   crew doctor                                   check python3, the Claude binary and the crew folder
+#   crew add [name] [--config-dir DIR]            add an account (default names worker1, worker2, ...)
+#   crew login <name> [--email E] [--sso] [--console]   sign it in (run this yourself in a terminal)
+#   crew logout <name> | crew rename <old> <new> | crew remove <name> [--purge]
+#   crew list                                     every account: logged in?, email, login expiry
+#   crew usage [--probe] [name...]                5-hour and weekly usage with reset times
+#   crew run <name> [claude args...]              open Claude Code as that account
+#   crew chat <name|auto> [--new] [--model M] "message"    talk to one account by name; the conversation persists
+#   crew job start <job> <cwd> <prompt-file> [--account NAME] [--model M] [--add-dir DIR]... [--permission-mode M]
+#   crew job resume <job> (<message-file> | -m "text")
+#   crew job status [job] | stop <job> | watch <job> | wait <job> <carry-file> <pid>... | autoresume <job> | move <job> <name>
+#   crew sync-rules [name...]                     copy your global CLAUDE.md into the accounts
+#
+# Environment: CREW_HOME (default ~/.claude-crew), CREW_CLAUDE_BIN (the claude binary), CREW_PERMISSION_MODE
+# (jobs and chats; default "auto" when this Claude Code has it, else "acceptEdits"), CREW_MODEL (default opus for
+# jobs, sonnet for chats), CREW_SYNC_RULES=0 (never copy CLAUDE.md), CREW_MAIN_DIR (default ~/.claude).
+# Never prints credentials. Never signs in for you.
+set -u
+SELF="$0"
+BIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+SKILL_DIR="$(dirname "$BIN_DIR")"
+CREW_HOME="${CREW_HOME:-$HOME/.claude-crew}"
+MAIN_DIR="${CREW_MAIN_DIR:-$HOME/.claude}"
+ACC="$CREW_HOME/accounts"; JOBS="$CREW_HOME/jobs"; CHATS="$CREW_HOME/chats"; PROBES="$CREW_HOME/probes"
+
+die() { echo "crew: $*" >&2; exit 2; }
+need_py() { command -v python3 >/dev/null 2>&1 || die "python3 is required (macOS: xcode-select --install)"; }
+ensure_home() { mkdir -p "$ACC" "$JOBS" "$CHATS" "$PROBES"; chmod 700 "$CREW_HOME" 2>/dev/null; }
+
+claude_bin() {
+  if [ -n "${CREW_CLAUDE_BIN:-}" ]; then echo "$CREW_CLAUDE_BIN"; return; fi
+  local best="" bestv="" c v
+  for c in "$(command -v claude 2>/dev/null)" "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" \
+           "$HOME/Library/Application Support/Claude/claude-code/"*/*/claude.app/Contents/MacOS/claude \
+           "$HOME"/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude; do
+    [ -n "$c" ] && [ -x "$c" ] || continue
+    v=$("$c" --version 2>/dev/null | awk '{print $1}'); [ -n "$v" ] || continue
+    if [ -z "$bestv" ] || [ "$(printf '%s\n%s\n' "$bestv" "$v" | sort -V | tail -1)" = "$v" ]; then bestv="$v"; best="$c"; fi
+  done
+  [ -n "$best" ] || die "no Claude Code binary found (install Claude Code, or set CREW_CLAUDE_BIN)"
+  echo "$best"
+}
+
+valid_name() { echo "$1" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,30}$' || die "names use a-z, 0-9, _ and -, up to 31 characters"
+  case "$1" in main|auto|all|job|jobs) die "'$1' is reserved";; esac; }
+exists() { [ "$1" = main ] || [ -f "$ACC/$1/config_dir" ]; }
+config_dir() { if [ "$1" = main ]; then echo "$MAIN_DIR"; else cat "$ACC/$1/config_dir"; fi; }
+account_names() { [ -d "$ACC" ] && for d in "$ACC"/*/; do [ -f "$d/config_dir" ] && basename "$d"; done; }
+
+# Run Claude Code as an account. "main" unsets CLAUDE_CONFIG_DIR so it uses the normal login.
+as_account() { local name="$1"; shift; local b; b=$(claude_bin)
+  if [ "$name" = main ]; then env -u CLAUDE_CONFIG_DIR "$b" "$@"; else CLAUDE_CONFIG_DIR="$(config_dir "$name")" "$b" "$@"; fi; }
+
+auth_json() { as_account "$1" auth status --json 2>/dev/null; }
+logged_in() { auth_json "$1" | python3 -c 'import json,sys
+try: print("yes" if json.load(sys.stdin).get("loggedIn") else "no")
+except Exception: print("no")' | grep -q yes; }
+
+perm_mode() { if [ -n "${CREW_PERMISSION_MODE:-}" ]; then echo "$CREW_PERMISSION_MODE"; return; fi
+  local f="$CREW_HOME/.perm_mode"
+  if [ ! -s "$f" ]; then if "$(claude_bin)" --help 2>/dev/null | grep -q '"auto"'; then echo auto > "$f"; else echo acceptEdits > "$f"; fi; fi
+  cat "$f"; }
+
+sync_rules_one() { local name="$1" dst
+  [ "$name" = main ] && return 0; [ "${CREW_SYNC_RULES:-1}" = 0 ] && return 0
+  [ -f "$MAIN_DIR/CLAUDE.md" ] || return 0
+  dst="$(config_dir "$name")/CLAUDE.md"
+  if ! cmp -s "$MAIN_DIR/CLAUDE.md" "$dst" 2>/dev/null; then
+    [ -f "$dst" ] && cp -p "$dst" "$dst.before-crew-sync-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$(dirname "$dst")"; cp -p "$MAIN_DIR/CLAUDE.md" "$dst"; echo "crew: synced your global CLAUDE.md into $name" >&2
+  fi; }
+
+# ---- usage -------------------------------------------------------------------------------------------------------
+read_usage() { # prints "name window pct resets_epoch age_hours" lines from the newest rate_limit_event per account
+  need_py; python3 - "$CREW_HOME" "$@" <<'PY'
+import json, os, sys, glob, time
+home, want = sys.argv[1], sys.argv[2:]
+files = []
+for sub in ('jobs', 'chats', 'probes'): files += glob.glob(os.path.join(home, sub, '*.jsonl'))
+files.sort(key=os.path.getmtime, reverse=True)
+best = {}
+for f in files:
+    try: acct = open(f[:-6] + '.account').read().strip()
+    except OSError: continue
+    if acct in best or (want and acct not in want): continue
+    try:
+        with open(f, 'rb') as fh:
+            fh.seek(max(0, os.path.getsize(f) - 8_000_000)); lines = fh.read().decode('utf-8', 'ignore').splitlines()
+    except OSError: continue
+    for line in reversed(lines):
+        if '"rate_limit_event"' not in line: continue
+        try: info = json.loads(line).get('rate_limit_info') or {}
+        except Exception: continue
+        best[acct] = (os.path.getmtime(f), info); break
+for acct, (mt, info) in sorted(best.items()):
+    age = (time.time() - mt) / 3600
+    for name, w in sorted((info.get('unifiedWindows') or {}).items()):
+        print(acct, name, round(100 * float(w.get('utilization', 0))), int(w.get('resetsAt', 0)), '%.1f' % age)
+PY
+}
+
+probe() { local name="$1" f; f="$PROBES/$name.jsonl"; echo "$name" > "$PROBES/$name.account"
+  printf 'Reply with the single word OK.' | as_account "$name" -p --model haiku --output-format stream-json --verbose > "$f" 2> "$PROBES/$name.err"
+  grep -q '"rate_limit_event"' "$f" || echo "crew: $name: the probe got no usage reading ($(tail -c 160 "$PROBES/$name.err" | tr '\n' ' '))" >&2; }
+
+cmd_usage() { ensure_home; local do_probe=0 names=() n
+  for n in "$@"; do case "$n" in --probe) do_probe=1;; *) exists "$n" || die "no account '$n'"; names+=("$n");; esac; done
+  [ ${#names[@]} -gt 0 ] || names=($(account_names))
+  [ ${#names[@]} -gt 0 ] || die "no accounts yet: crew add"
+  if [ $do_probe = 1 ]; then for n in "${names[@]}"; do if logged_in "$n"; then probe "$n"; else echo "$n: not signed in (crew login $n)"; fi; done; fi
+  local out; out=$(read_usage "${names[@]}")
+  for n in "${names[@]}"; do
+    if ! echo "$out" | grep -q "^$n "; then echo "$n: no reading yet (crew usage --probe $n)"; continue; fi
+    echo "$out" | grep "^$n " | while read -r a w p r age; do
+      printf '%-12s %-10s %3s%% used, resets %s\n' "$a" "$w" "$p" "$(python3 -c "import datetime,sys;print(datetime.datetime.fromtimestamp(int(sys.argv[1])).strftime('%a %d %b %H:%M'))" "$r")"
+    done
+    age=$(echo "$out" | grep "^$n " | head -1 | awk '{print $5}')
+    stale=$(python3 -c "print('  STALE: crew usage --probe $n' if float('$age') > 3 else '')")
+    echo "$n: reading is ${age} h old$stale"
+  done
+  echo "(main's usage: inside a Claude Code session use /usage, or the app's usage panel)"; }
+
+pick_account() { # the logged-in non-main account with the most weekly room; probes stale or missing readings
+  local names=() n out stale=()
+  for n in $(account_names); do logged_in "$n" && names+=("$n"); done
+  [ ${#names[@]} -gt 0 ] || die "no logged-in accounts: crew add, then crew login <name>"
+  out=$(read_usage "${names[@]}")
+  for n in "${names[@]}"; do
+    a=$(echo "$out" | grep "^$n " | head -1 | awk '{print $5}')
+    if [ -z "$a" ] || python3 -c "import sys;sys.exit(0 if float('$a') > 3 else 1)"; then stale+=("$n"); fi
+  done
+  for n in ${stale[@]+"${stale[@]}"}; do probe "$n"; done
+  out=$(read_usage "${names[@]}")
+  pick=$(echo "$out" | awk '$2=="seven_day"{print $3, $1}' | sort -n | head -1 | awk '{print $2}')
+  [ -n "$pick" ] || pick="${names[0]}"
+  echo "$pick"; }
+
+# ---- accounts ------------------------------------------------------------------------------------------------------
+cmd_add() { ensure_home; local name="" dir=""
+  while [ $# -gt 0 ]; do case "$1" in --config-dir) dir="$2"; shift 2;; -*) die "unknown option $1";; *) name="$1"; shift;; esac; done
+  if [ -z "$name" ]; then local i=1; while exists "worker$i"; do i=$((i+1)); done; name="worker$i"; fi
+  valid_name "$name"; exists "$name" && die "'$name' already exists"
+  [ -n "$dir" ] || dir="$ACC/$name/config"
+  mkdir -p "$ACC/$name" "$dir"; (cd "$dir" && pwd) > "$ACC/$name/config_dir"
+  case "$dir" in "$ACC/$name/config") touch "$ACC/$name/owned";; esac
+  sync_rules_one "$name"
+  echo "added '$name' (settings folder $(cat "$ACC/$name/config_dir"))"
+  logged_in "$name" && echo "'$name' is already signed in" || echo "next: sign it in yourself, in a terminal:  $SELF login $name"; }
+
+cmd_login() { local name="${1:?usage: crew login <name> [--email E] [--sso] [--console]}"; shift; exists "$name" || die "no account '$name'"
+  [ "$name" = main ] && die "main is your normal login; manage it in Claude Code itself"
+  echo "Opening the Claude sign-in for '$name'. Sign in with the account you want '$name' to be."
+  echo "(Use a different account for each name; the same account twice shares one usage limit.)"
+  as_account "$name" auth login "$@"; local rc=$?
+  [ $rc = 0 ] && logged_in "$name" && echo "'$name' is signed in. Check it with: crew list" || echo "crew: sign-in for '$name' did not finish (rc $rc)"; }
+
+cmd_logout() { local name="${1:?name}"; exists "$name" || die "no account '$name'"; [ "$name" = main ] && die "not for main"; as_account "$name" auth logout; }
+
+cmd_rename() { local old="${1:?old}" new="${2:?new}"; exists "$old" || die "no account '$old'"; [ "$old" = main ] && die "main cannot be renamed"
+  valid_name "$new"; exists "$new" && die "'$new' already exists"
+  for f in "$JOBS"/*.account "$CHATS"/*.account "$PROBES"/*.account; do [ -f "$f" ] && [ "$(cat "$f")" = "$old" ] && echo "$new" > "$f"; done
+  [ -f "$CHATS/$old.session" ] && for x in session cwd jsonl account; do [ -f "$CHATS/$old.$x" ] && mv "$CHATS/$old.$x" "$CHATS/$new.$x"; done
+  [ -f "$PROBES/$old.jsonl" ] && for x in jsonl account err; do [ -f "$PROBES/$old.$x" ] && mv "$PROBES/$old.$x" "$PROBES/$new.$x"; done
+  mv "$ACC/$old" "$ACC/$new"
+  if [ -f "$ACC/$new/owned" ]; then echo "$ACC/$new/config" > "$ACC/$new/config_dir"; fi
+  echo "renamed '$old' to '$new'"; }
+
+cmd_remove() { local name="${1:?name}" purge="${2:-}"; exists "$name" || die "no account '$name'"; [ "$name" = main ] && die "main cannot be removed"
+  if [ "$purge" = --purge ]; then
+    [ -f "$ACC/$name/owned" ] || die "'$name' uses a folder crew did not create; remove that folder yourself if you want"
+    as_account "$name" auth logout >/dev/null 2>&1; rm -rf -- "${ACC:?}/${name:?}"; echo "removed '$name' and its settings folder"
+  else rm -f -- "$ACC/$name/config_dir"; mkdir -p "$CREW_HOME/removed"; mv "$ACC/$name" "$CREW_HOME/removed/$name-$(date +%Y%m%d-%H%M%S)"
+    echo "removed '$name' from the crew (its settings folder is kept; --purge deletes a crew-made one)"; fi; }
+
+cmd_list() { ensure_home; need_py; printf '%-12s %-6s %-34s %-17s %s\n' NAME LOGIN EMAIL "LOGIN EXPIRES" "SETTINGS FOLDER"
+  for n in main $(account_names); do
+    auth_json "$n" | python3 -c 'import json,sys
+n, d = sys.argv[1], sys.argv[2]
+try: j = json.load(sys.stdin)
+except Exception: j = {}
+exp = (j.get("loginExpiresAt") or "")[:16].replace("T", " ")
+print("%-12s %-6s %-34s %-17s %s" % (n, "yes" if j.get("loggedIn") else "NO", j.get("email") or "-", exp or "-", d))' "$n" "$(config_dir "$n")"
+  done; }
+
+cmd_run() { local name="${1:?name}"; shift; exists "$name" || die "no account '$name'"; sync_rules_one "$name"; as_account "$name" "$@"; }
+
+cmd_sync() { local n; local names=("$@"); [ ${#names[@]} -gt 0 ] || names=($(account_names))
+  for n in "${names[@]}"; do exists "$n" || die "no account '$n'"; CREW_SYNC_RULES=1 sync_rules_one "$n"; done; echo "rules in sync"; }
+
+# ---- chat ----------------------------------------------------------------------------------------------------------
+cmd_chat() { ensure_home; need_py; local name="" new=0 model="${CREW_MODEL:-sonnet}" msg=""
+  while [ $# -gt 0 ]; do case "$1" in --new) new=1; shift;; --model) model="$2"; shift 2;; *) if [ -z "$name" ]; then name="$1"; else msg="$1"; fi; shift;; esac; done
+  [ -n "$name" ] && [ -n "$msg" ] || die 'usage: crew chat <name|auto> [--new] [--model M] "message"'
+  [ "$name" = auto ] && name=$(pick_account)
+  exists "$name" || die "no account '$name'"; logged_in "$name" || die "'$name' is not signed in; run in a terminal: $SELF login $name"
+  sync_rules_one "$name"
+  local base="$CHATS/$name" args=(-p --model "$model" --output-format stream-json --verbose --permission-mode "$(perm_mode)") cwd
+  echo "$name" > "$base.account"
+  if [ $new = 0 ] && [ -s "$base.session" ]; then cwd=$(cat "$base.cwd"); args+=(--resume "$(cat "$base.session")"); else cwd=$(pwd); echo "$cwd" > "$base.cwd"; fi
+  (cd "$cwd" && printf '%s' "$msg" | as_account "$name" "${args[@]}") > "$base.last" 2> "$base.err"; local rc=$?
+  cat "$base.last" >> "$base.jsonl"
+  python3 - "$base" "$name" <<'PY'
+import json, sys
+base, name = sys.argv[1], sys.argv[2]
+sid = res = None; err = False
+for line in open(base + '.last', encoding='utf-8', errors='replace'):
+    try: e = json.loads(line)
+    except Exception: continue
+    if e.get('session_id'): sid = e['session_id']
+    if e.get('type') == 'result': res, err = e.get('result'), e.get('is_error')
+if sid: open(base + '.session', 'w').write(sid)
+print(f"[{name}] " + (res if res is not None else '(no reply; see ' + base + '.err)'))
+sys.exit(1 if err or res is None else 0)
+PY
+}
+
+# ---- jobs ----------------------------------------------------------------------------------------------------------
+job_running() { local p; [ -f "$JOBS/$1.pid" ] || return 1; p=$(cat "$JOBS/$1.pid")
+  kill -0 "$p" 2>/dev/null && ps -o command= -p "$p" 2>/dev/null | grep -q crew-job-run; }
+
+job_launch() { local job="$2" i
+  rm -f "$JOBS/$job.pid"
+  nohup python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$BIN_DIR/crew-job-run" "$@" \
+    > "$JOBS/$job.run.out" 2>&1 < /dev/null &
+  disown 2>/dev/null
+  for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$JOBS/$job.pid" ] && break; sleep 0.5; done
+  if [ -s "$JOBS/$job.pid" ]; then echo "job '$job' running detached on $(cat "$JOBS/$job.account") (pid $(cat "$JOBS/$job.pid"))"
+  else echo "crew: job '$job' did not start:"; tail -5 "$JOBS/$job.run.out" "$JOBS/$job.err" 2>/dev/null; return 1; fi; }
+
+cmd_job() { ensure_home; need_py; local sub="${1:-status}"; shift || true
+  case "$sub" in
+  start)
+    local job="${1:?job name}" cwd="${2:?cwd}" pf="${3:?prompt file}" acct="" model="${CREW_MODEL:-opus}" perm="" dirs=(); shift 3
+    while [ $# -gt 0 ]; do case "$1" in --account) acct="$2"; shift 2;; --model) model="$2"; shift 2;; --add-dir) dirs+=("$(cd "$2" && pwd)"); shift 2;;
+      --permission-mode) perm="$2"; shift 2;; *) die "unknown option $1";; esac; done
+    echo "$job" | grep -Eq '^[A-Za-z0-9._-]+$' || die "job names use letters, digits, . _ -"
+    [ -e "$JOBS/$job.cwd" ] && die "job '$job' exists (crew job resume, or pick a new name)"
+    [ -d "$cwd" ] && [ -f "$pf" ] || die "cwd or prompt file missing"
+    [ -n "$acct" ] && [ "$acct" != auto ] || acct=$(pick_account)
+    exists "$acct" || die "no account '$acct'"; logged_in "$acct" || die "'$acct' is not signed in; run in a terminal: $SELF login $acct"
+    sync_rules_one "$acct"
+    (cd "$cwd" && pwd) > "$JOBS/$job.cwd"; echo "$acct" > "$JOBS/$job.account"; echo "$model" > "$JOBS/$job.model"
+    echo "${perm:-$(perm_mode)}" > "$JOBS/$job.perm"
+    : > "$JOBS/$job.dirs"; for d in ${dirs[@]+"${dirs[@]}"}; do echo "$d" >> "$JOBS/$job.dirs"; done
+    : > "$JOBS/$job.inbox"; : > "$JOBS/$job.outbox"; echo 0 > "$JOBS/$job.outbox.seen"
+    { echo "# Job $job (account $acct, model $model, started $(date '+%d %b %H:%M') by a Claude session on this machine)"
+      echo "Before anything else, read and follow $SKILL_DIR/contract.md. Your job name is $job."
+      echo "Your mailbox: $JOBS/$job.outbox (to the controller) and $JOBS/$job.inbox (from it)."
+      echo "---"; cat "$pf"; } > "$JOBS/$job.prompt.md"
+    job_launch start "$job" ;;
+  resume)
+    local job="${1:?job}" mf; [ -s "$JOBS/$job.session" ] || die "no session for '$job' yet"
+    job_running "$job" && die "'$job' is still running; message it through its inbox"
+    if [ "${2:-}" = -m ]; then mf="$JOBS/$job.msg-$(date +%Y%m%d-%H%M%S).md"; printf '%s\n' "${3:?text}" > "$mf"
+    else mf="${2:?message file or -m text}"; mf="$(cd "$(dirname "$mf")" && pwd)/$(basename "$mf")"; fi
+    job_launch resume "$job" "$mf" ;;
+  status)
+    local f j st last end; for f in "$JOBS"/${1:-*}.cwd; do [ -f "$f" ] || continue; j=$(basename "$f" .cwd)
+      st=idle; job_running "$j" && st=RUNNING
+      last=$(grep "^WORKER $j" "$JOBS/$j.outbox" 2>/dev/null | tail -1)
+      end=$(python3 -c 'import json,sys
+try: d=json.load(open(sys.argv[1]))
+except Exception: sys.exit()
+print("last run ended", d["ended"], "exit", d["exit"], "LIMITED until %s" % d["resets_at"] if d["limited"] else "", "LOGIN LAPSED" if d.get("auth_failed") else "")' "$JOBS/$j.status" 2>/dev/null)
+      echo "$j [$(cat "$JOBS/$j.account")] $st; ${end:-no finished run yet}; last outbox: ${last:-none}"; done ;;
+  stop)
+    local job="${1:?job}" p c; job_running "$job" || { echo "'$job' is not running"; return 0; }
+    p=$(cat "$JOBS/$job.pid"); for c in $(pgrep -P "$p"); do pkill -P "$c" 2>/dev/null; kill "$c" 2>/dev/null; done; kill "$p"; echo "job '$job' stopped" ;;
+  watch)
+    local job="${1:?job}" out seen start size; out="$JOBS/$job.outbox"; seen="$JOBS/$job.outbox.seen"
+    touch "$out"; [ -f "$seen" ] || echo 0 > "$seen"; start=$(cat "$seen")
+    while true; do size=$(wc -c < "$out" | tr -d ' ')
+      if [ "$size" -gt "$start" ]; then echo "JOB $job OUTBOX:"; tail -c +$((start + 1)) "$out"; echo "$size" > "$seen"; return 0; fi
+      job_running "$job" || { echo "JOB $job: not running"; tail -c 1500 "$JOBS/$job.run.out" 2>/dev/null; return 0; }
+      sleep "${CREW_WATCH_SECONDS:-10}"; done ;;
+  wait)
+    local job="${1:?job}" carry="${2:?carry file}" p alive; shift 2
+    carry="$(cd "$(dirname "$carry")" && pwd)/$(basename "$carry")"
+    while true; do [ -s "$JOBS/$job.inbox" ] && break
+      alive=0; for p in "$@"; do kill -0 "$p" 2>/dev/null && alive=1; done; [ $alive = 1 ] || break; sleep "${CREW_WATCH_SECONDS:-30}"; done
+    echo "crew: waking '$job' at $(date +%H:%M)"; cmd_job resume "$job" "$carry" ;;
+  autoresume)
+    local job="${1:?job}" at target
+    at=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("resets_at") or "")' "$JOBS/$job.status")
+    if [ -n "$at" ]; then target=$(( $(python3 -c 'import datetime,sys;print(int(datetime.datetime.strptime(sys.argv[1],"%Y-%m-%d %H:%M:%S").timestamp()))' "$at") + 120 ))
+    else target=$(( $(date +%s) + 1800 )); fi
+    while [ "$(date +%s)" -lt "$target" ]; do sleep 30; done
+    cmd_job resume "$job" -m "You were stopped by your account's usage limit, which has now reset. Carry on: check git status, git log, your Resume note and your inbox, then continue from your last step." ;;
+  move)
+    local job="${1:?job}" to="${2:?account}" from sid cwd slug src dst found
+    job_running "$job" && die "'$job' is running; crew job stop it first"
+    exists "$to" || die "no account '$to'"; from=$(cat "$JOBS/$job.account"); [ "$from" = "$to" ] && { echo "already on $to"; return 0; }
+    sid=$(cat "$JOBS/$job.session"); cwd=$(cat "$JOBS/$job.cwd"); slug=$(printf '%s' "$cwd" | sed 's/[^A-Za-z0-9]/-/g')
+    src="$(config_dir "$from")/projects/$slug"
+    if [ ! -f "$src/$sid.jsonl" ]; then found=$(ls "$(config_dir "$from")"/projects/*/"$sid.jsonl" 2>/dev/null | head -1)
+      [ -n "$found" ] || die "no transcript for session $sid under $from"; src=$(dirname "$found"); slug=$(basename "$src"); fi
+    dst="$(config_dir "$to")/projects/$slug"; mkdir -p "$dst"; cp -p "$src/$sid.jsonl" "$dst/"; [ -d "$src/$sid" ] && cp -Rp "$src/$sid" "$dst/"
+    echo "$to" > "$JOBS/$job.account"; echo "job '$job' moved from $from to $to (same conversation)" ;;
+  *) die "job commands: start, resume, status, stop, watch, wait, autoresume, move" ;;
+  esac; }
+
+cmd_doctor() { local ok=1 b
+  command -v python3 >/dev/null 2>&1 && echo "python3: $(python3 --version 2>&1)" || { echo "python3: MISSING"; ok=0; }
+  b=$(CREW_HOME="$CREW_HOME" claude_bin 2>/dev/null) && echo "claude: $b ($("$b" --version 2>/dev/null | head -1))" || { echo "claude: NOT FOUND (set CREW_CLAUDE_BIN)"; ok=0; }
+  echo "crew folder: $CREW_HOME"; echo "accounts: main $(account_names | tr '\n' ' ')"
+  [ $ok = 1 ] && echo "ready" || return 1; }
+
+case "${1:-help}" in
+  doctor) shift; cmd_doctor "$@";;      add) shift; cmd_add "$@";;        login) shift; cmd_login "$@";;
+  logout) shift; cmd_logout "$@";;      rename) shift; cmd_rename "$@";;  remove) shift; cmd_remove "$@";;
+  list|ls) shift; cmd_list "$@";;       usage) shift; cmd_usage "$@";;    run) shift; cmd_run "$@";;
+  chat|ask) shift; cmd_chat "$@";;      job) shift; cmd_job "$@";;        sync-rules) shift; cmd_sync "$@";;
+  help|-h|--help) sed -n '2,24p' "$SELF" | sed 's/^# \{0,1\}//';;
+  *) die "unknown command '$1' (crew help)";;
+esac

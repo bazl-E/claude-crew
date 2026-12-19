@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+# A stand-in for the claude CLI, for crew's offline tests. State lives in $CLAUDE_CONFIG_DIR (or $FAKE_MAIN_DIR).
+import json, os, sys, time, uuid, re
+cfg = os.environ.get('CLAUDE_CONFIG_DIR') or os.environ.get('FAKE_MAIN_DIR', '/nonexistent')
+a = sys.argv[1:]
+def auth():
+    try: return json.load(open(os.path.join(cfg, 'fake-auth.json')))
+    except Exception: return {'loggedIn': False}
+if a[:1] == ['--version']: print('9.9.9 (Claude Code)'); sys.exit()
+if a[:1] == ['--help']: print('--permission-mode <mode> (choices: "acceptEdits", "auto", "plan")'); sys.exit()
+if a[:2] == ['auth', 'status']: print(json.dumps(auth())); sys.exit()
+if a[:2] == ['auth', 'login']:
+    email = a[a.index('--email') + 1] if '--email' in a else 'someone@example.com'
+    os.makedirs(cfg, exist_ok=True)
+    json.dump({'loggedIn': True, 'email': email, 'loginExpiresAt': '2099-01-01T00:00:00Z'}, open(os.path.join(cfg, 'fake-auth.json'), 'w'))
+    print('Logged in as ' + email); sys.exit()
+if a[:2] == ['auth', 'logout']:
+    try: os.remove(os.path.join(cfg, 'fake-auth.json'))
+    except OSError: pass
+    sys.exit()
+if '-p' in a:
+    if not auth().get('loggedIn'): print('Failed to authenticate', file=sys.stderr); sys.exit(1)
+    prompt = sys.stdin.read()
+    sid = a[a.index('--resume') + 1] if '--resume' in a else str(uuid.uuid4())
+    slug = re.sub(r'[^A-Za-z0-9]', '-', os.getcwd())
+    hist = os.path.join(cfg, 'projects', slug, sid + '.jsonl')
+    if '--resume' in a and not os.path.exists(hist):
+        print('No conversation found with session ID: ' + sid, file=sys.stderr); sys.exit(1)
+    os.makedirs(os.path.dirname(hist), exist_ok=True)
+    turns = (open(hist).read().count('\n') if os.path.exists(hist) else 0)
+    open(hist, 'a').write(prompt.replace('\n', ' ')[:200] + '\n')
+    try: util = float(open(os.path.join(cfg, 'fake-weekly')).read())
+    except Exception: util = 0.1
+    out = lambda d: (print(json.dumps(d)), sys.stdout.flush())
+    out({'type': 'system', 'subtype': 'init', 'session_id': sid, 'cwd': os.getcwd()})
+    out({'type': 'rate_limit_event', 'session_id': sid, 'rate_limit_info': {'status': 'allowed', 'unifiedWindows': {
+        'five_hour': {'utilization': util / 2, 'resetsAt': int(time.time()) + 3600},
+        'seven_day': {'utilization': util, 'resetsAt': int(time.time()) + 86400 * 3}}}})
+    m = re.search(r'Your mailbox: (\S+)\.outbox', prompt)
+    if m:
+        job = os.path.basename(m.group(1))
+        open(m.group(1) + '.outbox', 'a').write('WORKER %s %s:\nhello from %s\n--- end\n' % (job, time.strftime('%H:%M'), job))
+    time.sleep(float(os.environ.get('FAKE_SLEEP', '0')))
+    out({'type': 'result', 'session_id': sid, 'is_error': False, 'num_turns': turns + 1,
+         'result': 'turn %d: %s' % (turns + 1, prompt.strip().splitlines()[-1][:80] if prompt.strip() else '')})
+    sys.exit()
+print('fake-claude: unsupported args', a, file=sys.stderr); sys.exit(2)
