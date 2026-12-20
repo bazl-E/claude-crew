@@ -11,6 +11,8 @@ and hand them long jobs that keep running even when you close the app.
 ![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
 ![Claude Code skill](https://img.shields.io/badge/Claude%20Code-skill-d97757)
 
+<sub>From the maker of <a href="#more-apps-from-the-maker-of-claude-crew">Pizazoo and Alcove</a></sub>
+
 </div>
 
 ---
@@ -270,6 +272,33 @@ want them there.
 editor). Crew accounts run through the Claude Code command line that ships with any of them.
 
 **Windows?** Not yet. It needs bash and POSIX process sessions; WSL should work but is untested.
+
+## More apps from the maker of Claude Crew
+
+Claude Crew is free and MIT-licensed. It comes from [Pizazoo](https://pizazoo.com/?utm_source=github&utm_medium=readme&utm_campaign=claude-crew), which makes small,
+private apps for Mac, iPhone and iPad. If the crew saves you some time, these might too:
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="https://pizazoo.com/?utm_source=github&utm_medium=readme&utm_campaign=claude-crew"><img src=".github/assets/apps/pizazoo.png" width="88" height="88" alt="Pizazoo app icon"></a><br>
+      <b><a href="https://pizazoo.com/?utm_source=github&utm_medium=readme&utm_campaign=claude-crew">Pizazoo</a></b><br>
+      <sub>Screenshot organizer for Mac, iPhone and iPad</sub>
+      <p>Sorts every screenshot into receipts, codes, chats, travel and more on its own, right on
+      your device. Find any screenshot by the words in it. No account needed.</p>
+      <a href="https://pizazoo.com/download/?utm_source=github&utm_medium=readme&utm_campaign=claude-crew">Mac</a> ·
+      <a href="https://apps.apple.com/app/id6800687784">iPhone and iPad</a>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="https://alcovetasks.com/?utm_source=github&utm_medium=readme&utm_campaign=claude-crew"><img src=".github/assets/apps/alcove.png" width="88" height="88" alt="Alcove app icon"></a><br>
+      <b><a href="https://alcovetasks.com/?utm_source=github&utm_medium=readme&utm_campaign=claude-crew">Alcove</a></b><br>
+      <sub>Tasks and notes for Mac, iPhone and iPad</sub>
+      <p>A calm to-do list, daily planner and notes app. Capture tasks in plain words, plan your week
+      on a calendar, keep notes that do the maths, and move work along on boards.</p>
+      <a href="https://apps.apple.com/app/id6817797913">Mac, iPhone and iPad</a>
+    </td>
+  </tr>
+</table>
 
 ## License
 
